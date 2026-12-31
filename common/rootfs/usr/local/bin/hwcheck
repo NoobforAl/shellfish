@@ -1,0 +1,166 @@
+#!/bin/ksh
+#
+# hwcheck - can this machine run the distro?
+#
+# Usage: hwcheck [install|live|system]
+#   install  before installing to a disk (run by the USB installer menu)
+#   live     at every boot of the live USB
+#   system   on an installed system (default)
+#
+# Env:  EXCLUDE_DISK=sdN   ignore this disk (the USB stick we booted from)
+#
+# Exit: 0 = all good, 1 = warnings, 2 = cannot run / install here.
+#
+# NOTE: this script also runs inside the install ramdisk, so it may only
+# use ksh, sed, sysctl, disklabel, dmesg, ifconfig and df (no awk!).
+#
+# About "how little RAM is enough": the check can only run after the
+# OpenBSD kernel has booted. On a machine far below the minimum the kernel
+# itself stops first, so this script never gets the chance to complain.
+
+MODE=${1:-system}
+
+case $MODE in
+install) MIN_RAM=128; REC_RAM=512;  MIN_DISK=4096; REC_DISK=16384 ;;
+live)    MIN_RAM=256; REC_RAM=900;  MIN_DISK=0;    REC_DISK=0 ;;
+system)  MIN_RAM=128; REC_RAM=512;  MIN_DISK=0;    REC_DISK=0 ;;
+*)       print -u2 "usage: hwcheck [install|live|system]"; exit 64 ;;
+esac
+
+FAILS=0
+WARNS=0
+function ok   { print "  [ OK ] $*"; }
+function warn { print "  [WARN] $*"; WARNS=$((WARNS + 1)); }
+function fail { print "  [FAIL] $*"; FAILS=$((FAILS + 1)); }
+
+# Physical disks, one per line.
+function list_disks {
+	typeset IFS=, _d
+	for _d in $(sysctl -n hw.disknames); do
+		_d=${_d%%:*}
+		case $_d in sd[0-9]*|wd[0-9]*) print $_d ;; esac
+	done
+}
+
+# Disk size in MB (0 if unknown).
+function disk_mb {
+	[ -c /dev/r${1}c ] || (cd /dev && sh ./MAKEDEV $1 >/dev/null 2>&1)
+	set -- $(disklabel -d $1 2>/dev/null | sed -n \
+	    -e 's/^bytes\/sector: *\([0-9]*\).*/\1/p' \
+	    -e 's/^total sectors: *\([0-9]*\).*/\1/p')
+	if [ $# -eq 2 ]; then
+		print $(( $1 * $2 / 1048576 ))
+	else
+		print 0
+	fi
+}
+
+function disk_desc {
+	dmesg | sed -n "/^$1 at /{s/.*<\(.*\)>.*/\1/p;q;}"
+}
+
+print "Hardware check ($MODE):"
+
+# --- CPU -------------------------------------------------------------
+arch=$(sysctl -n hw.machine)
+if [ "$arch" = amd64 ]; then
+	ok "Architecture: amd64"
+else
+	fail "Architecture '$arch' is not supported (this build is amd64 only)"
+fi
+# The install ramdisk's sysctl lacks some names: fall back to dmesg.
+ncpu=$(sysctl -n hw.ncpuonline 2>/dev/null)
+[ -n "$ncpu" ] || ncpu=$(sysctl -n hw.ncpu 2>/dev/null)
+if [ -z "$ncpu" ]; then
+	ncpu=0
+	for _c in $(dmesg | sed -n 's/^\(cpu[0-9][0-9]*\) at mainbus0: .*/\1/p'); do
+		case " $_seen " in *" $_c "*) ;; *) _seen="$_seen $_c"; ncpu=$((ncpu + 1)) ;; esac
+	done
+fi
+ok "CPU: $(sysctl -n hw.model) ($ncpu core(s))"
+
+# --- RAM -------------------------------------------------------------
+mem=$(sysctl -n hw.physmem 2>/dev/null)
+[ -n "$mem" ] || mem=$(dmesg | sed -n 's/^real mem = \([0-9]*\).*/\1/p' | sed '$!d')
+mem=$(( ${mem:-0} / 1048576 ))
+if [ $mem -lt $MIN_RAM ]; then
+	fail "RAM: $mem MB - need at least $MIN_RAM MB"
+elif [ $mem -lt $REC_RAM ]; then
+	warn "RAM: $mem MB - works, but $REC_RAM MB or more is recommended"
+else
+	ok "RAM: $mem MB"
+fi
+
+# --- Disks (installer only) -----------------------------------------
+if [ $MIN_DISK -gt 0 ]; then
+	best=0 bestd= count=0 lines=
+	for d in $(list_disks); do
+		[ "$d" = "${EXCLUDE_DISK:-}" ] && continue
+		mb=$(disk_mb $d)
+		count=$((count + 1))
+		lines="$lines
+         $d: $((mb / 1024)) GB  $(disk_desc $d)"
+		if [ $mb -gt $best ]; then best=$mb; bestd=$d; fi
+	done
+	if [ $count -eq 0 ]; then
+		fail "Disk: no disk found to install to (only the USB stick?)"
+	elif [ $best -lt $MIN_DISK ]; then
+		fail "Disk: largest is $((best / 1024)) GB - need at least $((MIN_DISK / 1024)) GB"
+	elif [ $best -lt $REC_DISK ]; then
+		warn "Disk: largest is $bestd, $((best / 1024)) GB - $((REC_DISK / 1024)) GB+ recommended"
+	else
+		ok "Disk: $bestd, $((best / 1024)) GB"
+	fi
+	[ -n "$lines" ] && print "$lines"
+fi
+
+# --- Free space (live / installed system) ----------------------------
+# Packages and updates land in /usr/local (or / when it is not separate).
+if [ $MODE != install ]; then
+	fs=/usr/local
+	[ -d $fs ] || fs=/
+	free=$(df -k $fs 2>/dev/null | sed -n '2s/^[^ ]* *[0-9]* *[0-9]* *\([0-9]*\).*/\1/p')
+	free=$(( ${free:-0} / 1024 ))
+	if [ $free -lt 500 ]; then
+		warn "Free space on $fs: $free MB - packages and updates may fail"
+	else
+		ok "Free space on $fs: $free MB"
+	fi
+fi
+
+# --- Network ---------------------------------------------------------
+wired= wifi=
+for i in $( (ifconfig -a 2>/dev/null || ifconfig 2>/dev/null) | sed -n 's/^\([a-z][a-z0-9]*\): flags=.*/\1/p'); do
+	# skip loopback and virtual interfaces
+	case $i in
+	lo*|enc*|pflog*|pfsync*|vlan*|bridge*|veb*|vport*|vether*|tun*|tap*|wg*|carp*|gif*|gre*|mpe*|mpip*|trunk*|aggr*)
+		continue ;;
+	esac
+	# The ramdisk's ifconfig may not print "media:", so anything that is
+	# not clearly Wi-Fi counts as a wired card.
+	if [ -n "$(ifconfig $i 2>/dev/null | sed -n '/IEEE802.11/p')" ]; then
+		wifi="$wifi $i"
+	else
+		wired="$wired $i"
+	fi
+done
+if [ -n "$wired" ]; then
+	ok "Wired network:$wired"
+	[ -n "$wifi" ] && ok "Wi-Fi:$wifi (set up manually, see: man hostname.if)"
+elif [ -n "$wifi" ]; then
+	warn "Only Wi-Fi found:$wifi - may need firmware (fw_update) and manual setup"
+else
+	warn "No network card found - packages and updates will not install"
+fi
+
+# --- Result ----------------------------------------------------------
+print
+if [ $FAILS -gt 0 ]; then
+	print "Result: NOT SUPPORTED ($FAILS problem(s), $WARNS warning(s))"
+	exit 2
+elif [ $WARNS -gt 0 ]; then
+	print "Result: OK with $WARNS warning(s)"
+	exit 1
+fi
+print "Result: OK"
+exit 0

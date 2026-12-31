@@ -1,0 +1,7 @@
+# daily.local - extra work for the nightly /etc/daily run.
+# Output is mailed to root; read it with:  doas mail
+
+# Apply OpenBSD security patches automatically.
+echo ""
+echo "Security patches (syspatch):"
+/bin/ksh /etc/distro/apply-patches.sh 2>&1

@@ -1,0 +1,71 @@
+# Packages installed on both editions (one per line, exact OpenBSD package
+# names incl. flavor - "--" means the plain flavor; check names with:
+# pkg_info -Q <name>).
+# A package that fails to install is skipped and logged - it never stops
+# the rest. Base OpenBSD already ships: tmux, doas, ksh, vi, mg, ssh, ftp,
+# openssl/libressl, pf, top, systat.
+
+# editors
+vim--
+neovim
+nano
+
+# shells
+bash
+zsh
+bash-completion
+
+# system monitoring / info
+htop
+btop
+ncdu
+smartmontools
+dmidecode
+pv
+usbutils
+pciutils
+memtester
+
+# files & search
+tree
+ripgrep
+fd
+fzf
+bat
+mc
+nnn--
+rsync--
+unzip--
+zip
+7zip
+
+# rescue & disks (data recovery, Windows/Linux file systems)
+testdisk
+ddrescue
+ntfs_3g
+exfat-fuse
+e2fsprogs
+
+# backup & security audit
+restic
+lynis
+
+# network
+curl
+wget
+mosh
+mtr--
+nmap
+lynx
+iftop
+iperf3
+fping
+socat
+
+# dev / scripting
+git
+tig
+delta
+shellcheck
+jq
+python%3

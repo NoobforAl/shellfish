@@ -1,0 +1,122 @@
+# Checks the scripts and builds all three images inside OpenBSD VMs.
+#
+#   push / pull request / "Run workflow"  -> images as downloadable artifacts
+#   push a tag such as v1.0               -> also creates a GitHub release
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths-ignore: ["**.md"]
+  pull_request:
+    paths-ignore: ["**.md"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: ShellCheck
+        run: |
+          shellcheck -s ksh -S error \
+            common/lib.sh common/scripts/*.sh \
+            common/rootfs/usr/local/bin/* common/rootfs/etc/*.local \
+            common/rootfs/etc/rc.local live/rootfs/etc/rc.local \
+            installer/*.sh installer/install.site installer/ramdisk/easy-install \
+            live/*.sh
+
+  image:
+    needs: lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: installer-iso
+            script: installer/build-iso.sh
+          - name: installer-usb
+            script: installer/build-installer.sh
+          - name: live-usb
+            script: live/build-live.sh
+    name: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The live build needs a VM with the same release as OBSD_VERSION.
+      - name: Read the OpenBSD version from config.sh
+        id: cfg
+        run: |
+          . ./config.sh
+          echo "release=$OBSD_VERSION" >>"$GITHUB_OUTPUT"
+
+      - name: Build in OpenBSD ${{ steps.cfg.outputs.release }}
+        uses: vmactions/openbsd-vm@e134fcc94e49365caeaf8934e490b79381d4b1b4 # v1.5.0
+        with:
+          release: ${{ steps.cfg.outputs.release }}
+          sync: rsync
+          run: |
+            set -e
+            set -o pipefail
+            df -h
+            # Public default password of the CI-built live image (see README).
+            LIVE_PASSWORD=shellfish ksh ${{ matrix.script }} 2>&1 | tee build.log
+            # Only out/ and build.log have to be copied back.
+            rm -rf build
+            cd out
+            for f in *-live-*.img; do
+              [ -f "$f" ] || continue
+              echo "Compressing $f"
+              rm -f "$f.sha256"
+              gzip -6 "$f"
+              sha256 "$f.gz" >"$f.gz.sha256"
+            done
+            ls -lh
+
+      - name: Check the result
+        run: |
+          grep -F '[FAIL]' build.log | sed 's/^ */::warning::package not installed: /' || true
+          cd out
+          sha256sum -c -- *.sha256
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.name }}
+          path: out/
+          compression-level: 0
+          retention-days: 14
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: image
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" \
+            --title "$TAG" --generate-notes

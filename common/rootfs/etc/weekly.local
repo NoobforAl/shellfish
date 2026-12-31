@@ -1,0 +1,7 @@
+# weekly.local - extra work for the weekly /etc/weekly run.
+# Output is mailed to root; read it with:  doas mail
+
+# Update installed packages (security fixes for third-party software).
+echo ""
+echo "Package updates (pkg_add -u):"
+/usr/sbin/pkg_add -u -I 2>&1

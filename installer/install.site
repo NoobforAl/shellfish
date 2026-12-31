@@ -1,0 +1,15 @@
+#!/bin/ksh
+#
+# install.site - run by the OpenBSD installer at the very end of an
+# installation, inside the new system (chroot). It comes from the
+# siteXX.tgz set that the build script adds to the USB image.
+
+. /etc/distro/distro.conf
+print "=== $DISTRO_NAME: applying configuration ==="
+
+/bin/ksh /etc/distro/harden.sh install 2>&1 | tee /var/log/distro-install.log
+
+# Packages need the internet, so they are installed on the first boot.
+print '/bin/ksh /etc/distro/firstboot.sh' >>/etc/rc.firsttime
+
+rm -f /install.site

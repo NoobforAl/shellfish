@@ -1,0 +1,435 @@
+#!/bin/ksh
+#
+# easy-install - friendly front end for the OpenBSD installer.
+#
+# Lives in the install ramdisk (bsd.rd) as /distro/easy-install and is
+# started from /.profile before the stock
+#   "(I)nstall, (U)pgrade, (A)utoinstall or (S)hell?"
+# prompt. Leaving this menu (option 5 or Ctrl-C) drops you to that stock
+# prompt, so nothing is lost if something here goes wrong.
+#
+# Only uses tools present in the ramdisk: ksh, sed, sysctl, disklabel,
+# dmesg, mount, stty.
+
+. /distro/distro.conf
+
+VNAME=${VNAME:-$(sysctl -n kern.osrelease)}
+ARCH=${ARCH:-$(sysctl -n hw.machine)}
+SETVER=${VNAME%.*}${VNAME#*.}            # 7.9 -> 79
+SETDIR=$VNAME/$ARCH
+RESP=/auto_install.conf
+MIN_DISK_MB=4096
+MEDIA=
+HW=0
+
+trap 'stty echo 2>/dev/null; print; print "Cancelled."; exit 1' INT
+
+function hr {
+	print -- "------------------------------------------------------------------"
+}
+
+function pause {
+	typeset _x
+	read -r _x?"Press Enter to continue... "
+}
+
+function list_disks {
+	typeset IFS=, _d
+	for _d in $(sysctl -n hw.disknames); do
+		_d=${_d%%:*}
+		case $_d in sd[0-9]*|wd[0-9]*) print $_d ;; esac
+	done
+}
+
+function disk_mb {
+	[ -c /dev/r${1}c ] || (cd /dev && sh ./MAKEDEV $1 >/dev/null 2>&1)
+	set -- $(disklabel -d $1 2>/dev/null | sed -n \
+	    -e 's/^bytes\/sector: *\([0-9]*\).*/\1/p' \
+	    -e 's/^total sectors: *\([0-9]*\).*/\1/p')
+	if [ $# -eq 2 ]; then print $(( $1 * $2 / 1048576 )); else print 0; fi
+}
+
+function disk_desc {
+	dmesg | sed -n "/^$1 at /{s/.*<\(.*\)>.*/\1/p;q;}"
+}
+
+# Find what we booted from: a CD/DVD (the ISO) or a USB disk holding our
+# install sets. Prints e.g. "cd0" or "sd1".
+function find_media {
+	typeset _d
+	mkdir -p /mnt2
+	for _d in $(sysctl -n hw.disknames | sed 's/,/ /g'); do
+		_d=${_d%%:*}
+		case $_d in cd[0-9]*) ;; *) continue ;; esac
+		[ -b /dev/${_d}a ] || (cd /dev && sh ./MAKEDEV $_d >/dev/null 2>&1)
+		mount -t cd9660 -r /dev/${_d}a /mnt2 2>/dev/null || continue
+		if [ -f /mnt2/$SETDIR/site$SETVER.tgz ]; then
+			umount /mnt2
+			print $_d
+			return 0
+		fi
+		umount /mnt2
+	done
+	for _d in $(list_disks); do
+		[ -b /dev/${_d}a ] || (cd /dev && sh ./MAKEDEV $_d >/dev/null 2>&1)
+		mount -r /dev/${_d}a /mnt2 2>/dev/null || continue
+		if [ -f /mnt2/$SETDIR/base$SETVER.tgz -a -f /mnt2/$SETDIR/site$SETVER.tgz ]; then
+			umount /mnt2
+			print $_d
+			return 0
+		fi
+		umount /mnt2
+	done
+	return 1
+}
+
+# ask VAR "question" [default]
+function ask {
+	typeset _a
+	read -r _a?"$2${3:+ [$3]}: "
+	_a=${_a:-$3}
+	eval "$1=\$_a"
+}
+
+# askpass VAR "question"
+function askpass {
+	typeset _p1 _p2
+	while :; do
+		stty -echo
+		read -r _p1?"$2: "; print
+		read -r _p2?"Repeat: "; print
+		stty echo
+		if [ ${#_p1} -lt 8 ]; then
+			print "  Please use at least 8 characters."
+		elif [ "$_p1" != "$_p2" ]; then
+			print "  The passwords do not match, try again."
+		else
+			break
+		fi
+	done
+	eval "$1=\$_p1"
+}
+
+# 32 random characters ($RANDOM is arc4random-backed in OpenBSD's ksh).
+function randpw {
+	typeset _p= _i=0
+	set -A _c A B C D E F G H J K L M N P Q R S T U V W X Y Z \
+	    a b c d e f g h i j k m n p q r s t u v w x y z 2 3 4 5 6 7 8 9
+	while [ $_i -lt 32 ]; do
+		_p=$_p${_c[RANDOM % ${#_c[*]}]}
+		_i=$((_i + 1))
+	done
+	print -- "$_p"
+}
+
+function run_hwcheck {
+	hr
+	EXCLUDE_DISK=$MEDIA /distro/hwcheck install
+	HW=$?
+	hr
+}
+
+
+# --- settings (all editable on the review screen) ----------------------
+E_HOST= E_USER= E_PW= E_KEY= E_TZ= E_KBD=us E_DISK= E_SSH=on
+CANDS=
+
+# Disks big enough to install to, excluding the USB stick.
+function find_targets {
+	typeset _d _mb _best=0
+	CANDS=
+	for _d in $(list_disks); do
+		[ "$_d" = "$MEDIA" ] && continue
+		_mb=$(disk_mb $_d)
+		[ $_mb -ge $MIN_DISK_MB ] || continue
+		CANDS="$CANDS $_d"
+		# Suggest the biggest disk.
+		if [ $_mb -gt $_best ]; then _best=$_mb; E_DISK=$_d; fi
+	done
+	[ -n "$CANDS" ]
+}
+
+function disk_line {
+	print "$1  $(( $(disk_mb $1) / 1024 )) GB  $(disk_desc $1)"
+}
+
+function edit_host {
+	typeset _h
+	while :; do
+		ask _h "Computer name (hostname)" "${E_HOST:-$DEFAULT_HOSTNAME}"
+		if [[ $_h == [A-Za-z0-9]*([A-Za-z0-9-]) ]]; then E_HOST=$_h; return; fi
+		print "  Use letters, digits and '-' only."
+	done
+}
+
+function edit_user {
+	typeset _u
+	while :; do
+		ask _u "Your user name (lower case, e.g. alex)" "$E_USER"
+		case $_u in
+		root|daemon|operator|bin|build|sshd|www|nobody|_*)
+			print "  '$_u' is reserved, pick another."; continue ;;
+		esac
+		if [[ $_u == [a-z]*([a-z0-9_-]) ]] && [ ${#_u} -le 31 ]; then
+			E_USER=$_u; return
+		fi
+		print "  Start with a letter; then use a-z, 0-9, '-' or '_'."
+	done
+}
+
+function edit_pw {
+	askpass E_PW "Password for ${E_USER:-your user}"
+}
+
+function edit_kbd {
+	typeset _k
+	print "  Common layouts: us uk de fr es it pt br se no dk fi nl be ch ru jp"
+	while :; do
+		ask _k "Keyboard layout" "$E_KBD"
+		if [[ $_k == [a-z]*([a-z.]) ]]; then E_KBD=$_k; return; fi
+		print "  Example: us, de, fr"
+	done
+}
+
+function edit_tz {
+	typeset _t
+	print "  Examples: UTC  Europe/London  Europe/Berlin  America/New_York  Asia/Tokyo"
+	while :; do
+		ask _t "Time zone" "$E_TZ"
+		if [[ $_t == [A-Za-z]*([A-Za-z0-9/_+-]) ]]; then E_TZ=$_t; return; fi
+		print "  Use the Region/City form, e.g. Europe/Paris"
+	done
+}
+
+function edit_disk {
+	typeset _d _n=0 _pick
+	set -A _list
+	print "  Disks you can install to (the install media $MEDIA is hidden):"
+	for _d in $CANDS; do
+		_n=$((_n + 1))
+		_list[$_n]=$_d
+		print "    $_n) $(disk_line $_d)"
+	done
+	while :; do
+		ask _pick "Disk number" "1"
+		if [[ $_pick == +([0-9]) ]] && [ $_pick -ge 1 -a $_pick -le $_n ]; then
+			E_DISK=${_list[$_pick]}; return
+		fi
+		print "  Type a number from 1 to $_n."
+	done
+}
+
+function edit_ssh {
+	if [ $E_SSH = on ]; then E_SSH=off; else E_SSH=on; fi
+}
+
+function edit_key {
+	typeset _k
+	print "  Paste an SSH public key (ssh-ed25519 AAAA...). With a key, SSH"
+	print "  password login is turned off. Type 'none' to remove the key."
+	ask _k "SSH public key" ""
+	case $_k in
+	none) E_KEY= ;;
+	ssh-*|ecdsa-*|sk-*) E_KEY=$_k ;;
+	'') ;;
+	*) print "  That does not look like a public key - not changed." ;;
+	esac
+}
+
+# The review screen: shows every setting; type a number to change it.
+function review {
+	typeset _c _keytxt
+	while :; do
+		if [ -n "$E_KEY" ]; then
+			_keytxt="${E_KEY%% *} ...  (password login off)"
+		else
+			_keytxt="none"
+		fi
+		print
+		hr
+		print "  Ready to install. Check the settings - type a number to change one."
+		hr
+		print "   1) Computer name : $E_HOST"
+		print "   2) User name     : $E_USER   (becomes admin with 'doas')"
+		print "   3) Password      : ********"
+		print "   4) Keyboard      : $E_KBD"
+		print "   5) Time zone     : $E_TZ"
+		print "   6) Install on    : $(disk_line $E_DISK)"
+		print "   7) SSH server    : $E_SSH   (log in from other computers)"
+		print "   8) SSH key       : $_keytxt"
+		hr
+		print "   I) Install now          C) Cancel"
+		print
+		read -r _c?"Choice [I]: "
+		case ${_c:-I} in
+		1) edit_host ;;
+		2) edit_user ;;
+		3) edit_pw ;;
+		4) edit_kbd ;;
+		5) edit_tz ;;
+		6) edit_disk ;;
+		7) edit_ssh ;;
+		8) edit_key ;;
+		[Ii]) return 0 ;;
+		[Cc]) return 1 ;;
+		*) print "  Type 1-8, I or C." ;;
+		esac
+	done
+}
+
+function easy_install {
+	typeset _c _rootpw _sshd
+
+	if [ -z "$MEDIA" ]; then
+		print "Could not find the install files on any CD or USB disk."
+		print "Use option 5 (Advanced) instead."
+		return 1
+	fi
+	if [ $HW -ge 2 ]; then
+		print "The hardware check failed, so the easy install is disabled."
+		print "You can still try option 5 (Advanced) at your own risk."
+		return 1
+	fi
+	if ! find_targets; then
+		print "No disk of at least $((MIN_DISK_MB / 1024)) GB found to install to."
+		return 1
+	fi
+
+	# Everything has a sensible default; only the user and password
+	# have to be typed. All of it can be changed on the review screen.
+	E_HOST=${E_HOST:-$DEFAULT_HOSTNAME}
+	E_TZ=${E_TZ:-$DEFAULT_TZ}
+
+	hr
+	print "Easy install - just two questions, then you can review everything."
+	print "Nothing is written to disk until you confirm. Ctrl-C cancels."
+	hr
+	[ -n "$E_USER" ] || edit_user
+	[ -n "$E_PW" ]   || edit_pw
+
+	review || { print "Cancelled - nothing was changed."; return 1; }
+
+	print
+	print "  !!! EVERYTHING ON $(disk_line $E_DISK) WILL BE ERASED !!!"
+	print
+	read -r _c?"Type YES in capitals to start (anything else goes back): "
+	if [ "$_c" != YES ]; then
+		print "Not confirmed - nothing was changed."
+		return 1
+	fi
+
+	# root gets a long random password that nobody knows; the machine is
+	# administered with doas. (Set a root password later: doas passwd root)
+	_rootpw=$(randpw)
+	if [ $E_SSH = on ]; then _sshd=yes; else _sshd=no; fi
+
+	# Response file for the OpenBSD autoinstaller (see autoinstall(8)).
+	# Questions not listed here get the installer's default answer
+	# (e.g. network: first card, DHCP + IPv6 autoconf; whole-disk layout).
+	(
+	umask 077
+	{
+		print "Choose your keyboard layout = $E_KBD"
+		print "System hostname = $E_HOST"
+		print "Password for root account = $_rootpw"
+		print "Start sshd(8) by default = $_sshd"
+		print "Do you expect to run the X Window System = no"
+		print "Do you want the X Window System to be started by xenodm = no"
+		print "Change the default console to com0 = no"
+		print "Setup a user = $E_USER"
+		print "Full name for user = $E_USER"
+		print "Password for user = $E_PW"
+		[ -n "$E_KEY" ] && print "Public ssh key for user = $E_KEY"
+		print "Allow root ssh login = no"
+		print "What timezone are you in = $E_TZ"
+		print "Which disk is the root disk = $E_DISK"
+		print "Use (A)uto layout, (E)dit auto layout, or create (C)ustom layout = a"
+		case $MEDIA in
+		cd*)	# booted from the ISO (CD/DVD drive)
+			print "Location of sets = $MEDIA"
+			;;
+		*)	# booted from a USB stick
+			print "Location of sets = disk"
+			print "Is the disk partition already mounted = no"
+			print "Which disk contains the install media = $MEDIA"
+			print "partition has the install sets = a"
+			;;
+		esac
+		print "Pathname to the sets = $SETDIR"
+		print "Set name(s) = -game* -xfont* -xserv* +site* done"
+		print "Continue without verification = yes"
+		print "Exit to (S)hell, (H)alt or (R)eboot = r"
+	} >$RESP
+	)
+
+	hr
+	print "Installing - this takes a few minutes."
+	print "The computer reboots by itself when done: then remove the USB stick / CD."
+	print "On the first boot the extra tools are downloaded (needs internet)."
+	hr
+	# Hand over to the stock ramdisk /.profile: when it finds
+	# /auto_install.conf it starts OpenBSD's non-interactive install by
+	# itself (the official autoinstall mechanism). Exiting the menu here
+	# is what triggers it.
+	exit 0
+}
+
+function guided_encrypted {
+	hr
+	cat <<EOF
+Encrypted install uses the standard OpenBSD installer. It asks more
+questions - press Enter for the default on anything not listed here:
+
+  Setup a user?                        -> your user name
+  Allow root ssh login?                -> no
+  Encrypt the root disk with a (p)assphrase or (k)eydisk?
+                                       -> p
+     (you type this passphrase at EVERY boot - lose it, lose your data)
+EOF
+	case $MEDIA in
+	cd*)	# booted from the ISO (CD/DVD drive)
+		print "  Location of sets?                    -> $MEDIA"
+		;;
+	*)	# booted from a USB stick
+		print "  Location of sets?                    -> disk"
+		print "  Is the disk partition already mounted? -> no"
+		print "  Which disk contains the install media? -> ${MEDIA:-the USB stick}"
+		;;
+	esac
+	cat <<EOF
+  Set name(s)?                         -> -game* -xfont* -xserv* +site*
+                                          then: done
+  Continue without verification?       -> yes
+     (the site set holds $DISTRO_NAME's settings; OpenBSD didn't sign it)
+EOF
+	hr
+	pause
+	/install
+}
+
+# --- main --------------------------------------------------------------
+hr
+print "  $DISTRO_NAME $DISTRO_VERSION  -  based on OpenBSD $VNAME/$ARCH"
+hr
+MEDIA=$(find_media) || MEDIA=
+run_hwcheck
+[ $HW -ge 2 ] && print "This computer does not meet the minimum requirements."
+
+while :; do
+	print
+	print "  1) Easy install       2 questions + review screen (recommended)"
+	print "  2) Encrypted install  full-disk encryption (guided, more questions)"
+	print "  3) Upgrade            upgrade an existing installation"
+	print "  4) Hardware check     run the check again"
+	print "  5) Advanced           standard OpenBSD menu (install/upgrade/shell)"
+	print
+	read -r _choice?"Choice [1]: "
+	case ${_choice:-1} in
+	1) easy_install; pause ;;
+	2) guided_encrypted ;;
+	3) /upgrade ;;
+	4) run_hwcheck ;;
+	5) exit 0 ;;
+	*) print "Please type a number from 1 to 5." ;;
+	esac
+done

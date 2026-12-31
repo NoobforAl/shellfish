@@ -1,0 +1,4 @@
+# Everything here runs on OpenBSD: keep Unix line endings even on Windows.
+* text=auto eol=lf
+*.img binary
+*.tgz binary

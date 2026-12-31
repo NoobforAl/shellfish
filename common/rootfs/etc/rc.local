@@ -1,0 +1,6 @@
+# rc.local - runs at the end of every boot.
+# (The live USB has its own version of this file.)
+
+# The nightly patch job never runs on a machine that is off at night, so
+# also look for missing security patches after each boot, in the background.
+/bin/ksh /etc/distro/apply-patches.sh boot >>/var/log/distro-patches.log 2>&1 &
