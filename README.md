@@ -83,7 +83,7 @@ login). Pushing a tag such as `v1.0` also publishes them as a release.
 
 > **The live image built by GitHub has a public password:** user `live`,
 > password `shellfish`. Change it right after the first boot with `passwd`.
-> SSH is off on the live image.
+> SSH is off on the live image; if you turn it on, it accepts SSH keys only.
 
 The live image is compressed (`.img.gz`). Rufus and balenaEtcher can write
 it as it is; for `dd`, unpack it first with `gunzip`.

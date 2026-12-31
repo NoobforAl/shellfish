@@ -34,12 +34,16 @@ if [ -f $CFG ] && ! grep -q '^# BEGIN distro-hardening' $CFG; then
 			print "# An SSH key was given at install time: allow keys only."
 			print "PasswordAuthentication no"
 			print "KbdInteractiveAuthentication no"
+		elif [ $MODE = live ]; then
+			print "# Live images can be shared with a known password: allow keys only."
+			print "PasswordAuthentication no"
+			print "KbdInteractiveAuthentication no"
 		fi
 		print "# END distro-hardening"
 		print
 		cat $CFG
 	} >$CFG.new && mv $CFG.new $CFG && chmod 644 $CFG
-	log "sshd: root login off, 3 tries max, password login allowed: $([ $keys = yes ] && print no || print yes)"
+	log "sshd: root login off, 3 tries max, password login allowed: $([ $keys = yes -o $MODE = live ] && print no || print yes)"
 fi
 
 # --- Services ---------------------------------------------------------

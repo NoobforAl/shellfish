@@ -96,7 +96,10 @@ print "$MIRROR" >"$MNT/etc/installurl"
 ln -sf /usr/share/zoneinfo/UTC "$MNT/etc/localtime"
 dd if=/dev/urandom of="$MNT/etc/random.seed" bs=512 count=1 2>/dev/null
 dd if=/dev/urandom of="$MNT/var/db/host.random" bs=65536 count=1 2>/dev/null
-chmod 600 "$MNT/etc/random.seed" "$MNT/var/db/host.random"
+# Every copy of the image carries the same seeds, so they are not secret. The
+# sticky bit marks them as already used: the boot loader then does not count
+# them as good randomness, and the first boot replaces them with fresh ones.
+chmod 1600 "$MNT/etc/random.seed" "$MNT/var/db/host.random"
 
 msg "Adding the $DISTRO_NAME configuration"
 stage_overlay "$W/overlay" live
