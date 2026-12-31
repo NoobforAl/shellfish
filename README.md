@@ -216,3 +216,9 @@ network cards are configured automatically at boot, and sshd is off.
 - **The live image is 3.7 GB.** On a bigger stick the extra space is left
   unused. Raise `LIVE_IMG_MB` to use more.
 - **amd64 only.**
+
+## License
+
+The scripts and configuration in this repository are under the [MIT license](LICENSE).
+The built images also contain OpenBSD and third-party packages, which keep
+their own licenses.
